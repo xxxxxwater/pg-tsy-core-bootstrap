@@ -6,6 +6,7 @@ on:
 jobs:
   shadow-daemon:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     services:
       postgres:
         image: postgres:16
@@ -46,21 +47,24 @@ jobs:
       - run: cargo fmt --check
       - run: cargo build -p pg-core
       - name: Start real shadow daemon and prove operator surfaces
+        timeout-minutes: 4
         shell: bash
         run: |
           set -euo pipefail
           target/debug/pg-core --serve >/tmp/pg-core-daemon.log 2>&1 &
           pid=$!
           cleanup() {
+            echo "daemon-smoke: cleanup"
             kill -INT "$pid" 2>/dev/null || true
             wait "$pid" 2>/dev/null || true
             cat /tmp/pg-core-daemon.log || true
           }
           trap cleanup EXIT
 
+          echo "daemon-smoke: ready"
           ready=0
           for _ in $(seq 1 45); do
-            if curl -fsS http://127.0.0.1:18080/readyz >/tmp/ready.json; then
+            if curl --connect-timeout 1 --max-time 3 -fsS http://127.0.0.1:18080/readyz >/tmp/ready.json; then
               if jq -e '.ready == true' /tmp/ready.json >/dev/null; then
                 ready=1
                 break
@@ -75,12 +79,13 @@ jobs:
           test "$ready" -eq 1
           jq -e '.lease_healthy == true and .feeds_connected == .feeds_total and .feeds_total >= 4' /tmp/ready.json
 
-          code=$(curl -sS -o /tmp/denied.json -w '%{http_code}' http://127.0.0.1:18787/v1/snapshot)
+          code=$(curl --connect-timeout 1 --max-time 3 -sS -o /tmp/denied.json -w '%{http_code}' http://127.0.0.1:18787/v1/snapshot)
           test "$code" = "401"
 
+          echo "daemon-smoke: snapshot_ready"
           snapshot_ready=0
           for _ in $(seq 1 10); do
-            curl -fsS               -H "Authorization: Bearer $PG_OBSERVABILITY_TOKEN"               http://127.0.0.1:18787/v1/snapshot >/tmp/snapshot.json
+            curl --connect-timeout 1 --max-time 3 -fsS               -H "Authorization: Bearer $PG_OBSERVABILITY_TOKEN"               http://127.0.0.1:18787/v1/snapshot >/tmp/snapshot.json
             if jq -e '
               .schema_version == "runtime.snapshot.v1" and
               .runtime.mode == "shadow" and
@@ -106,14 +111,16 @@ jobs:
           done
           test "$snapshot_ready" -eq 1
 
-          curl -fsS             -H "Authorization: Bearer $PG_OBSERVABILITY_TOKEN"             'http://127.0.0.1:18787/v1/events?after=0&limit=20' >/tmp/events.json
+          curl --connect-timeout 1 --max-time 3 -fsS             -H "Authorization: Bearer $PG_OBSERVABILITY_TOKEN"             'http://127.0.0.1:18787/v1/events?after=0&limit=20' >/tmp/events.json
           jq -e '.events | any(.type == "observability.enabled")' /tmp/events.json
 
+          echo "daemon-smoke: graceful shutdown"
           kill -INT "$pid"
           wait "$pid"
           trap - EXIT
 
       - name: Stale market data must force SAFE_HOLD
+        timeout-minutes: 4
         shell: bash
         env:
           PG_INSTANCE_ID: daemon-observability-stale-ci
@@ -125,15 +132,17 @@ jobs:
           target/debug/pg-core --serve >/tmp/pg-core-stale.log 2>&1 &
           pid=$!
           cleanup() {
+            echo "daemon-smoke: cleanup"
             kill -INT "$pid" 2>/dev/null || true
             wait "$pid" 2>/dev/null || true
             cat /tmp/pg-core-stale.log || true
           }
           trap cleanup EXIT
 
+          echo "daemon-smoke: ready"
           ready=0
           for _ in $(seq 1 20); do
-            if curl -fsS http://127.0.0.1:18080/readyz >/tmp/stale-ready.json; then
+            if curl --connect-timeout 1 --max-time 3 -fsS http://127.0.0.1:18080/readyz >/tmp/stale-ready.json; then
               if jq -e '.ready == true' /tmp/stale-ready.json >/dev/null; then
                 ready=1
                 break
@@ -147,9 +156,10 @@ jobs:
           done
           test "$ready" -eq 1
 
+          echo "daemon-smoke: stale"
           stale=0
           for _ in $(seq 1 12); do
-            code=$(curl -sS -o /tmp/stale-ready.json -w '%{http_code}' http://127.0.0.1:18080/readyz || true)
+            code=$(curl --connect-timeout 1 --max-time 3 -sS -o /tmp/stale-ready.json -w '%{http_code}' http://127.0.0.1:18080/readyz || true)
             if [ "$code" = "503" ]; then
               stale=1
               break
@@ -162,7 +172,7 @@ jobs:
           done
           test "$stale" -eq 1
 
-          curl -fsS             -H "Authorization: Bearer $PG_OBSERVABILITY_TOKEN"             http://127.0.0.1:18787/v1/snapshot >/tmp/stale-snapshot.json
+          curl --connect-timeout 1 --max-time 3 -fsS             -H "Authorization: Bearer $PG_OBSERVABILITY_TOKEN"             http://127.0.0.1:18787/v1/snapshot >/tmp/stale-snapshot.json
           jq -e '
             .startup.ready == false and
             .safety.state == "SAFE_HOLD" and
@@ -170,11 +180,13 @@ jobs:
             ([.feeds[].status] | any(. == "STALE"))
           ' /tmp/stale-snapshot.json
 
+          echo "daemon-smoke: graceful shutdown"
           kill -INT "$pid"
           wait "$pid"
           trap - EXIT
 
       - name: Reconcile drift must enter SAFE_HOLD without killing daemon
+        timeout-minutes: 4
         shell: bash
         env:
           PG_INSTANCE_ID: daemon-observability-reconcile-ci
@@ -191,15 +203,17 @@ jobs:
           target/debug/pg-core --serve >/tmp/pg-core-reconcile.log 2>&1 &
           pid=$!
           cleanup() {
+            echo "daemon-smoke: cleanup"
             kill -INT "$pid" 2>/dev/null || true
             wait "$pid" 2>/dev/null || true
             cat /tmp/pg-core-reconcile.log || true
           }
           trap cleanup EXIT
 
+          echo "daemon-smoke: ready"
           ready=0
           for _ in $(seq 1 20); do
-            if curl -fsS http://127.0.0.1:18080/readyz >/tmp/reconcile-ready.json; then
+            if curl --connect-timeout 1 --max-time 3 -fsS http://127.0.0.1:18080/readyz >/tmp/reconcile-ready.json; then
               if jq -e '.ready == true' /tmp/reconcile-ready.json >/dev/null; then
                 ready=1
                 break
@@ -213,10 +227,11 @@ jobs:
           done
           test "$ready" -eq 1
 
+          echo "daemon-smoke: held"
           held=0
           for _ in $(seq 1 15); do
-            code=$(curl -sS -o /tmp/reconcile-ready.json -w '%{http_code}' http://127.0.0.1:18080/readyz || true)
-            curl -fsS               -H "Authorization: Bearer $PG_OBSERVABILITY_TOKEN"               http://127.0.0.1:18787/v1/snapshot >/tmp/reconcile-snapshot.json
+            code=$(curl --connect-timeout 1 --max-time 3 -sS -o /tmp/reconcile-ready.json -w '%{http_code}' http://127.0.0.1:18080/readyz || true)
+            curl --connect-timeout 1 --max-time 3 -fsS               -H "Authorization: Bearer $PG_OBSERVABILITY_TOKEN"               http://127.0.0.1:18787/v1/snapshot >/tmp/reconcile-snapshot.json
             if [ "$code" = "503" ] && jq -e '
               .safety.state == "SAFE_HOLD" and
               .safety.allow_new_exposure == false and
@@ -248,11 +263,13 @@ jobs:
           test "$held" -eq 1
           kill -0 "$pid"
 
+          echo "daemon-smoke: graceful shutdown"
           kill -INT "$pid"
           wait "$pid"
           trap - EXIT
 
       - name: Lease theft must fence and terminate old owner
+        timeout-minutes: 4
         shell: bash
         env:
           PG_INSTANCE_ID: daemon-observability-lease-ci
@@ -263,15 +280,17 @@ jobs:
           target/debug/pg-core --serve >/tmp/pg-core-lease.log 2>&1 &
           pid=$!
           cleanup() {
+            echo "daemon-smoke: cleanup"
             kill -INT "$pid" 2>/dev/null || true
             wait "$pid" 2>/dev/null || true
             cat /tmp/pg-core-lease.log || true
           }
           trap cleanup EXIT
 
+          echo "daemon-smoke: ready"
           ready=0
           for _ in $(seq 1 20); do
-            if curl -fsS http://127.0.0.1:18080/readyz >/tmp/lease-ready.json; then
+            if curl --connect-timeout 1 --max-time 3 -fsS http://127.0.0.1:18080/readyz >/tmp/lease-ready.json; then
               if jq -e '.ready == true and .lease_healthy == true' /tmp/lease-ready.json >/dev/null; then
                 ready=1
                 break
@@ -296,6 +315,7 @@ jobs:
           [[ "$after" == fault-injector:* ]]
           test "$after" != "$before"
 
+          echo "daemon-smoke: exited"
           exited=0
           for _ in $(seq 1 12); do
             if ! kill -0 "$pid" 2>/dev/null; then
